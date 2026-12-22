@@ -1,0 +1,12 @@
+[
+ {
+  "start": "0x001B590C",
+  "observed": true,
+  "note": "Indirect-call target in XPP section observed during boot."
+ },
+ {
+  "start": "0x001B60BB",
+  "observed": true,
+  "note": "Indirect-call target in XPP section observed during boot."
+ }
+]

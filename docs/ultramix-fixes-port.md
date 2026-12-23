@@ -56,7 +56,7 @@ were written separately and differ in detail.
 
 ## Not ported, and why
 
-- **In-game menu, input bindings, live resolution, texture dump/replace, audio-sync and latency
+- **In-game menu, input bindings, texture dump/replace, audio-sync and latency
   work** from the Ultramix patch. These are features rather than bug fixes, and Shrek's copy
   has its own rewrites of the same files (`hle_menu.cpp`, `d3d8_device.c`, `d3d8_display.c`).
   Porting them is a merge job of its own.
@@ -68,3 +68,18 @@ were written separately and differ in detail.
   notes say the program ran about a fifth faster and shrank from 133 MB to 30 MB. It changes
   the compiler for `shrek_opt.h` and the `SHREK_LTO` / `SHREK_AVX2` options, so it was left out.
 - **Precise clock and the 60 Hz gameplay hooks**: they patch DDR's own addresses.
+
+## Added 2026-12-23: live resolution and texture filtering
+
+The menu's Resolution and Texture filtering, and a preset that sets them, now apply at once
+instead of at the next start. Ported from Ultramix 4 (first made for Ultramix 1; its
+`docs/recompose-change-live-resolution.txt` describes the design):
+
+- `d3d8_rescale.c` (new), `d3d8_device.c` (`rescale_apply`, at the top of `present_scene`),
+  `d3d8_resources.c` (lists of live render targets and surfaces, remade at the new scale),
+  `d3d8_display.c` (scale and anisotropy setters), `hle_menu.cpp`.
+- Different from Ultramix: the device's own depth surface reports the title's size with the
+  factor in `host_scale`, as Shrek's `d3d8_CreateDevice` makes it. Ultramix's reports host pixels.
+- Left out: texture replacement and `console_targets`, which the Ultramix code is mixed with.
+
+The log says `D3D8 display: resolution changed to 3x (1920x1440) while running`.

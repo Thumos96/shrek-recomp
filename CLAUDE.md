@@ -32,9 +32,10 @@ Same scheme as the DDR Ultramix projects. `recompose/` is **not** part of this r
    patch's SHA-256). `get_recompose.py --update` resets to `BASE` and re-applies after the
    patch changed (edits inside `recompose/` are lost; ignored files such as DXC stay).
 
-The patch (57 files, about 660 KB) holds everything Shrek's recompose has that upstream
-`a59f743` lacks: Shrek's own runtime changes (December 2-14) and the generic fixes ported from
-the Ultramix projects on 2026-12-20 (`docs/ultramix-fixes-port.md`). It was checked: a fresh
+The patch (59 files, about 700 KB) holds everything Shrek's recompose has that upstream
+`a59f743` lacks: Shrek's own runtime changes (December 2-14), the generic fixes ported from
+the Ultramix projects on 2026-12-20 (`docs/ultramix-fixes-port.md`) and their live resolution
+switching, ported on 2026-12-23 (same document). It was checked: a fresh
 GitHub checkout of `BASE` plus the patch gives the same git tree as the hand-kept copy, and
 `make_recompose_patch.py` regenerates the patch byte for byte.
 

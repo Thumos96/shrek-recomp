@@ -579,6 +579,11 @@ static int title_main(int argc, char **argv)
             "Modern PC",
             "Quality-of-life PC settings: 3x (1440p), 16:9 widescreen, 16x texture filtering, sharp post-processing, 144 FPS, and 30 Hz game logic.",
             k_preset_modern);
+        /* The first start's welcome, with the presets above to choose from. The
+         * menu shows it only when a title has set one. */
+        recomp_menu_set_welcome(
+            "Shrek",
+            "Press Esc or F1 at any time in the game to open the options menu, where every setting can be changed later. Esc or F1 again closes it.");
     }
 
     g_xbox_mem_offset = xbox_GetMemoryOffset();

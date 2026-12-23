@@ -484,6 +484,18 @@ index e1bf047..6e8bcb9 100644
  
  /* Where this title's file belongs: RECOMP_DISPLAY_CONFIG if set,
   * otherwise the per-user path for `title_id`. Returns 0 if there is
+diff --git a/src/d3d/CMakeLists.txt b/src/d3d/CMakeLists.txt
+index cc9d92b..1a558b9 100644
+--- a/src/d3d/CMakeLists.txt
++++ b/src/d3d/CMakeLists.txt
+@@ -22,6 +22,7 @@ set(XBR_D3D8_SOURCES
+     d3d8_depthcopy.c
+     d3d8_clear.c
+     d3d8_display.c
++    d3d8_rescale.c
+     d3d8_compile.c
+     rhi.c
+     rhi_shader_cache.c
 diff --git a/src/d3d/d3d8_combiners.c b/src/d3d/d3d8_combiners.c
 index c6f6050..f1910ce 100644
 --- a/src/d3d/d3d8_combiners.c
@@ -1065,9 +1077,45 @@ index 783d571..c777638 100644
  }
  
 diff --git a/src/d3d/d3d8_device.c b/src/d3d/d3d8_device.c
-index cad4d82..bcacfb2 100644
+index cad4d82..fe49541 100644
 --- a/src/d3d/d3d8_device.c
 +++ b/src/d3d/d3d8_device.c
+@@ -239,26 +239,26 @@ RhiView  *d3d8_GetDefaultTargetView(void) { return g_device_state.rhi_default_rt
+ 
+ /* The device's depth as a shader input (d3d8_depthcopy.c), NULL where the
+  * backend could not make it sampleable. Remade if the image is. */
++static RhiView  *g_depth_sampled;
++static RhiImage *g_depth_sampled_of;
++
+ RhiView *d3d8_GetDepthSampledView(void)
+ {
+-    static RhiView  *view;
+-    static RhiImage *of;
+     RhiViewDesc vd;
+ 
+     if (!g_device_state.depth_image)
+         return NULL;
+-    if (view && of == g_device_state.depth_image)
+-        return view;
+-    if (view)
+-        rhi_view_destroy(view);
+-    of = g_device_state.depth_image;
++    if (g_depth_sampled && g_depth_sampled_of == g_device_state.depth_image)
++        return g_depth_sampled;
++    rhi_view_destroy(g_depth_sampled);
++    g_depth_sampled_of = g_device_state.depth_image;
+     memset(&vd, 0, sizeof vd);
+     vd.format = RHI_FORMAT_D24_UNORM_S8_UINT;
+     vd.dim = RHI_VIEW_DIM_2D;
+     vd.mip_count = 1;
+     vd.layer_count = 1;
+-    view = rhi_view_create(of, RHI_VIEW_SAMPLED, &vd);
+-    return view;
++    g_depth_sampled = rhi_view_create(g_depth_sampled_of, RHI_VIEW_SAMPLED, &vd);
++    return g_depth_sampled;
+ }
+ 
+ RhiImage *d3d8_GetDepthImage(void) { return g_device_state.depth_image; }
 @@ -277,6 +277,24 @@ static struct { int valid; float m33, m34, m43, m44; } g_wbuffer;
  static D3D8Surface *g_auto_ds;
  static D3D8Surface *g_cur_ds;
@@ -1198,7 +1246,33 @@ index cad4d82..bcacfb2 100644
      if (!(k > 0.0f && k < 1.0f))
          return FALSE;
      *k_out = k;
-@@ -1596,12 +1667,28 @@ static HRESULT __stdcall dev_SetRenderState(IDirect3DDevice8 *self, D3DRENDERSTA
+@@ -711,12 +782,17 @@ void xbox_D3D8SetUiHook(void (*draw)(void *out_view, unsigned width, unsigned he
+     g_ui_hook = draw;
+ }
+ 
++static void rescale_apply(void);
++
+ static void present_scene(void)
+ {
+     D3D8DeviceState *s = &g_device_state;
+     D3D8DisplayFit fit;
+     UINT w, h;
+ 
++    /* A resolution asked for from the menu, between two frames: the frame
++     * just finished is carried over, so this one presents it. */
++    rescale_apply();
+     if (!rhi_swapchain_view() || !s->rhi_scene_srv)
+         return;
+ 
+@@ -1288,6 +1364,7 @@ static ULONG __stdcall dev_Release(IDirect3DDevice8 *self)
+         d3d8_movie_shutdown();
+         xbox_D3D8ScreenCopyShutdown();
+         xbox_D3D8DepthCopyShutdown();
++        d3d8_rescale_shutdown();
+         d3d8_display_shutdown();
+         d3d8_vsh_shutdown();
+         d3d8_combiners_shutdown();
+@@ -1596,12 +1673,28 @@ static HRESULT __stdcall dev_SetRenderState(IDirect3DDevice8 *self, D3DRENDERSTA
      (void)self;
      g_d3d_setrs_count++;
      if ((DWORD)State < MAX_RENDER_STATES) {
@@ -1229,7 +1303,7 @@ index cad4d82..bcacfb2 100644
      return S_OK;
  }
  
-@@ -1618,7 +1705,11 @@ static HRESULT __stdcall dev_SetTextureStageState(IDirect3DDevice8 *self, DWORD
+@@ -1618,7 +1711,11 @@ static HRESULT __stdcall dev_SetTextureStageState(IDirect3DDevice8 *self, DWORD
  {
      (void)self;
      if (Stage < MAX_TEXTURE_STAGES && (DWORD)Type < MAX_TSS_STATES) {
@@ -1241,7 +1315,7 @@ index cad4d82..bcacfb2 100644
      }
      return S_OK;
  }
-@@ -1672,6 +1763,10 @@ static HRESULT __stdcall dev_SetTexture(IDirect3DDevice8 *self, DWORD Stage, IDi
+@@ -1672,6 +1769,10 @@ static HRESULT __stdcall dev_SetTexture(IDirect3DDevice8 *self, DWORD Stage, IDi
      (void)self;
      g_d3d_settexture_count++;
      if (Stage >= 4) return E_INVALIDARG;
@@ -1252,7 +1326,7 @@ index cad4d82..bcacfb2 100644
      g_cur_textures[Stage] = pTexture;
  
      /* Bind SRV to pixel shader */
-@@ -2121,6 +2216,7 @@ static HRESULT __stdcall dev_DrawPrimitive(IDirect3DDevice8 *self, D3DPRIMITIVET
+@@ -2121,6 +2222,7 @@ static HRESULT __stdcall dev_DrawPrimitive(IDirect3DDevice8 *self, D3DPRIMITIVET
  
      /* Prepare pipeline: shaders, input layout, constant buffers, render states */
      d3d8_shaders_prepare_draw(g_device_state.vertex_shader);  /* VS, then the combiner PS or the fixed-function one */
@@ -1260,7 +1334,7 @@ index cad4d82..bcacfb2 100644
      d3d8_states_apply();
  
      rhi_set_topology(topology);
-@@ -2145,6 +2241,7 @@ static HRESULT __stdcall dev_DrawIndexedPrimitive(IDirect3DDevice8 *self, D3DPRI
+@@ -2145,6 +2247,7 @@ static HRESULT __stdcall dev_DrawIndexedPrimitive(IDirect3DDevice8 *self, D3DPRI
  
      /* Vertex shader: try programmable VS first, fall back to FVF fixed-function */
      d3d8_shaders_prepare_draw(g_device_state.vertex_shader);  /* VS, then the combiner PS or the fixed-function one */
@@ -1268,7 +1342,7 @@ index cad4d82..bcacfb2 100644
      d3d8_states_apply();
  
      rhi_set_topology(topology);
-@@ -2376,6 +2473,7 @@ static HRESULT __stdcall dev_DrawPrimitiveUP(IDirect3DDevice8 *self, D3DPRIMITIV
+@@ -2376,6 +2479,7 @@ static HRESULT __stdcall dev_DrawPrimitiveUP(IDirect3DDevice8 *self, D3DPRIMITIV
      void *converted = NULL, *softened = NULL;
  
      if (!pVertexData || !VertexStreamZeroStride) return E_INVALIDARG;
@@ -1276,7 +1350,7 @@ index cad4d82..bcacfb2 100644
      {
          UINT n0 = 0;
          map_primitive_type(PrimitiveType, PrimitiveCount, &n0);
-@@ -2383,6 +2481,7 @@ static HRESULT __stdcall dev_DrawPrimitiveUP(IDirect3DDevice8 *self, D3DPRIMITIV
+@@ -2383,6 +2487,7 @@ static HRESULT __stdcall dev_DrawPrimitiveUP(IDirect3DDevice8 *self, D3DPRIMITIV
              n0 = PrimitiveCount * 4;
          else if (PrimitiveType == D3DPT_TRIANGLEFAN)
              n0 = PrimitiveCount + 2;
@@ -1284,7 +1358,7 @@ index cad4d82..bcacfb2 100644
          if (glow_through_camera(pVertexData, VertexStreamZeroStride, n0))
              return S_OK;
          switch (soften_pass(pVertexData, VertexStreamZeroStride, n0, &softened)) {
-@@ -2432,8 +2531,9 @@ static HRESULT __stdcall dev_DrawPrimitiveUP(IDirect3DDevice8 *self, D3DPRIMITIV
+@@ -2432,8 +2537,9 @@ static HRESULT __stdcall dev_DrawPrimitiveUP(IDirect3DDevice8 *self, D3DPRIMITIV
      /* Where a screen-space draw goes in widescreen: squeezed to 4:3 with
       * the HUD, or spanning the picture like a backdrop or a fade. After
       * prepare_draw, which is what decides whether this is a screen-space
@@ -1296,7 +1370,31 @@ index cad4d82..bcacfb2 100644
      d3d8_states_apply();
  
      rhi_set_topology(topology);
-@@ -2741,29 +2841,33 @@ static HRESULT __stdcall dev_SetRenderTarget(IDirect3DDevice8 *self, IDirect3DSu
+@@ -2607,8 +2713,10 @@ static HRESULT __stdcall dev_CreateRenderTarget(IDirect3DDevice8 *self, UINT Wid
+     *ppSurface = d3d8_surface_create(img, 0, 0, Width, Height, Format,
+                                      D3DPOOL_DEFAULT, D3DUSAGE_RENDERTARGET,
+                                      MultiSample, NULL, 0);
+-    if (*ppSurface)
++    if (*ppSurface) {
+         ((D3D8Surface *)*ppSurface)->host_scale = td.width / Width;
++        ((D3D8Surface *)*ppSurface)->own_image = TRUE;
++    }
+     rhi_image_destroy(img);
+     return *ppSurface ? S_OK : E_OUTOFMEMORY;
+ }
+@@ -2681,8 +2789,10 @@ static HRESULT __stdcall dev_CreateDepthStencilSurface(IDirect3DDevice8 *self, U
+     *ppSurface = d3d8_surface_create(img, 0, 0, Width, Height, surface_format,
+                                      D3DPOOL_DEFAULT, D3DUSAGE_DEPTHSTENCIL,
+                                      MultiSample, NULL, 0);
+-    if (*ppSurface)
++    if (*ppSurface) {
+         ((D3D8Surface *)*ppSurface)->host_scale = td.width / Width;
++        ((D3D8Surface *)*ppSurface)->own_image = TRUE;
++    }
+     rhi_image_destroy(img);
+     return *ppSurface ? S_OK : E_OUTOFMEMORY;
+ }
+@@ -2741,29 +2851,33 @@ static HRESULT __stdcall dev_SetRenderTarget(IDirect3DDevice8 *self, IDirect3DSu
          fprintf(stderr, "D3D8: SetRenderTarget with non-depth stencil surface\n");
          return E_INVALIDARG;
      }
@@ -1353,7 +1451,7 @@ index cad4d82..bcacfb2 100644
      }
      if (rt) IDirect3DSurface8_AddRef(pRenderTarget);
      if (ds) IDirect3DSurface8_AddRef(pZStencilSurface);
-@@ -2771,6 +2875,7 @@ static HRESULT __stdcall dev_SetRenderTarget(IDirect3DDevice8 *self, IDirect3DSu
+@@ -2771,6 +2885,7 @@ static HRESULT __stdcall dev_SetRenderTarget(IDirect3DDevice8 *self, IDirect3DSu
      if (g_cur_ds) IDirect3DSurface8_Release(&g_cur_ds->iface);
      g_cur_rt = rt;
      g_cur_ds = ds;
@@ -1361,7 +1459,7 @@ index cad4d82..bcacfb2 100644
  
      rtv = rt ? rt->rtv : g_device_state.rhi_default_rtv;
      dsv = ds ? ds->dsv : NULL;
-@@ -2805,35 +2910,48 @@ static HRESULT __stdcall dev_GetDepthStencilSurface(IDirect3DDevice8 *self, IDir
+@@ -2805,35 +2920,48 @@ static HRESULT __stdcall dev_GetDepthStencilSurface(IDirect3DDevice8 *self, IDir
      return S_OK;
  }
  
@@ -1432,7 +1530,7 @@ index cad4d82..bcacfb2 100644
  static float g_title_pixel_offset = 0.5f;
  
  void xbox_D3D8SetPixelOffset(float pixels)
-@@ -2856,6 +2974,11 @@ static float pixel_offset(void)
+@@ -2856,6 +2984,11 @@ static float pixel_offset(void)
      return env ? env_offset : g_title_pixel_offset;
  }
  
@@ -1444,7 +1542,7 @@ index cad4d82..bcacfb2 100644
  static void apply_host_viewport(void)
  {
      const D3DVIEWPORT8 *vp = &g_device_state.viewport;
-@@ -2866,8 +2989,8 @@ static void apply_host_viewport(void)
+@@ -2866,8 +2999,8 @@ static void apply_host_viewport(void)
      if (!rhi_device_ready())
          return;
  
@@ -1455,7 +1553,7 @@ index cad4d82..bcacfb2 100644
      hv.width     = (FLOAT)vp->Width * sx;
      hv.height    = (FLOAT)vp->Height * sy;
      hv.min_depth = vp->MinZ;
-@@ -2908,14 +3031,23 @@ static void apply_host_viewport(void)
+@@ -2908,14 +3041,23 @@ static void apply_host_viewport(void)
  
  /* Called once per draw, from the shader path that knows which kind of
   * draw it is. Cheap when nothing changes, which is the common case: a
@@ -1481,7 +1579,7 @@ index cad4d82..bcacfb2 100644
      apply_host_viewport();
  }
  
-@@ -2927,7 +3059,11 @@ void d3d8_SetTwoDSqueeze(BOOL on)
+@@ -2927,7 +3069,11 @@ void d3d8_SetTwoDSqueeze(BOOL on)
      /* The vertical zoom is for 3D draws only, so the viewport changes with
       * the kind of draw even where the squeeze does not. */
      if (was != g_2d_screen_space && g_3d_vzoom != 1.0f) {
@@ -1494,7 +1592,7 @@ index cad4d82..bcacfb2 100644
          apply_host_viewport();
          return;
      }
-@@ -3090,10 +3226,40 @@ static BOOL draw_samples_scene(void)
+@@ -3090,10 +3236,40 @@ static BOOL draw_samples_scene(void)
      UINT w = 0, h = 0;
  
      return tex && IDirect3DBaseTexture8_GetType(tex) == D3DRTYPE_TEXTURE &&
@@ -1536,7 +1634,7 @@ index cad4d82..bcacfb2 100644
  static BOOL draw_is_screen_pass(void)
  {
      IDirect3DBaseTexture8 *tex;
-@@ -3140,6 +3306,9 @@ BOOL d3d8_draw_escapes_squeeze(const void *vertices, UINT stride, UINT count)
+@@ -3140,6 +3316,9 @@ BOOL d3d8_draw_escapes_squeeze(const void *vertices, UINT stride, UINT count)
      UINT guest_w = d3d8_GetGuestWidth();
      float lo, hi;
  
@@ -1546,7 +1644,7 @@ index cad4d82..bcacfb2 100644
      if (!guest_w || !draw_extent(vertices, stride, count, &lo, &hi))
          return FALSE;
  
-@@ -3652,6 +3821,8 @@ void xbox_D3D8InterpPresent(void)
+@@ -3652,6 +3831,8 @@ void xbox_D3D8InterpPresent(void)
      if (!g_interp_on)
          return;
      follow_vrr();
@@ -1555,7 +1653,7 @@ index cad4d82..bcacfb2 100644
      present_scene();
      rhi_present(g_present_interval);
  }
-@@ -3660,6 +3831,9 @@ void xbox_D3D8Represent(void)
+@@ -3660,6 +3841,9 @@ void xbox_D3D8Represent(void)
  {
      if (!rhi_device_ready())
          return;
@@ -1565,7 +1663,117 @@ index cad4d82..bcacfb2 100644
      present_scene();
      rhi_present(g_present_interval);
  }
-@@ -3796,18 +3970,32 @@ static HRESULT __stdcall d3d8_CreateDevice(IDirect3D8 *self, UINT Adapter, DWORD
+@@ -3672,6 +3856,109 @@ void xbox_D3D8InterpEnd(void)
+     g_interp_on = FALSE;
+ }
+ 
++/* ================================================================
++ * The scene's scale, changed while running
++ *
++ * The in-game menu's Resolution asks from its own frame
++ * (xbox_D3D8SetResolutionScale) and the change is made here, at the next
++ * present, on the thread that draws and between two of the title's frames:
++ * the scene and its depth are remade at the new size, then every render
++ * target the title made at the scale (d3d8_resources_rescale), and what is
++ * bound is bound again. d3d8_rescale.c carries each picture over.
++ * ================================================================ */
++
++static volatile LONG g_rescale_to;      /* the scale asked for, 0: none */
++
++void xbox_D3D8SetResolutionScale(int scale)
++{
++    if (scale < 1) scale = 1;
++    if (scale > 8) scale = 8;
++    InterlockedExchange(&g_rescale_to, scale);
++}
++
++int xbox_D3D8GetResolutionScale(void)
++{
++    return (int)d3d8_display_scale();
++}
++
++static void rescale_apply(void)
++{
++    D3D8DeviceState *s = &g_device_state;
++    UINT want, was, w, h, unit = 1;
++    RhiImage *scene = NULL, *depth = NULL;
++    RhiView *rtv = NULL, *srv = NULL, *dv = NULL;
++
++    if (!g_rescale_to || g_interp_on)   /* an in-between frame is no boundary */
++        return;
++    want = (UINT)InterlockedExchange(&g_rescale_to, 0);
++    was = d3d8_display_scale();
++    if (!want || want == was || !rhi_device_ready() || !s->rhi_scene_image || !s->depth_image)
++        return;
++
++    d3d8_display_set_scale(want);
++    d3d8_display_scene_size(s->present_width, s->present_height, &w, &h);
++    scene = d3d8_rescale_remake(s->rhi_scene_image, w, h);
++    depth = d3d8_rescale_remake(s->depth_image, w, h);
++    if (scene)
++        rtv = rhi_view_create(scene, RHI_VIEW_RENDER_TARGET, NULL);
++    if (rtv)
++        srv = rhi_view_create(scene, RHI_VIEW_SAMPLED, NULL);
++    if (depth)
++        dv = rhi_view_create(depth, RHI_VIEW_DEPTH, NULL);
++    if (!srv || !dv) {
++        fprintf(stderr, "D3D8: the scene could not be made at %ux%u (%ux); it stays at "
++                "%ux%u\n", w, h, want, s->width, s->height);
++        rhi_view_destroy(rtv);
++        rhi_view_destroy(srv);
++        rhi_view_destroy(dv);
++        rhi_image_destroy(scene);
++        rhi_image_destroy(depth);
++        d3d8_display_set_scale(was);
++        return;
++    }
++
++    /* The same whole factor on both axes, or none, as when the device is
++     * made: for the device's own depth and for the offscreen targets. */
++    if (s->present_width && s->present_height && w % s->present_width == 0 &&
++        h % s->present_height == 0 && w / s->present_width == h / s->present_height)
++        unit = w / s->present_width;
++
++    /* The surfaces over the scene (the back buffer a title asked for) report
++     * its size in host pixels. The device's own depth reports the title's
++     * size and keeps the factor beside it (d3d8_CreateDevice). */
++    d3d8_surfaces_retarget(s->rhi_scene_image, scene, 0, w, h);
++    d3d8_surfaces_retarget(s->depth_image, depth, unit,
++                           unit > 1 ? s->present_width : w,
++                           unit > 1 ? s->present_height : h);
++    rhi_view_destroy(s->rhi_scene_srv);
++    rhi_view_destroy(s->rhi_default_rtv);
++    rhi_image_destroy(s->rhi_scene_image);
++    rhi_view_destroy(s->depth_view);
++    rhi_image_destroy(s->depth_image);
++    s->rhi_scene_image = scene;
++    s->rhi_default_rtv = rtv;
++    s->rhi_scene_srv = srv;
++    s->depth_image = depth;
++    s->depth_view = dv;
++    s->width = w;
++    s->height = h;
++    rhi_view_destroy(g_depth_sampled);
++    g_depth_sampled = NULL;
++    g_depth_sampled_of = NULL;
++    interp_target_destroy();            /* remade at the new size when wanted */
++
++    d3d8_set_scene_scale(unit);
++    d3d8_resources_rescale(d3d8_rescale_remake);
++
++    rhi_set_render_target(g_cur_rt ? g_cur_rt->rtv : s->rhi_default_rtv,
++                          g_cur_ds ? g_cur_ds->dsv : NULL);
++    rebind_stage_srvs(g_cur_rt ? g_cur_rt->image : NULL);
++    apply_host_viewport();
++    fprintf(stderr, "D3D8 display: resolution changed to %ux (%ux%u) while running\n",
++            want, w, h);
++    fflush(stderr);
++}
++
+ /* ================================================================
+  * Vtable
+  * ================================================================ */
+@@ -3796,18 +4083,32 @@ static HRESULT __stdcall d3d8_CreateDevice(IDirect3D8 *self, UINT Adapter, DWORD
      if (g_cur_rt) { IDirect3DSurface8_Release(&g_cur_rt->iface); g_cur_rt = NULL; }
      if (g_cur_ds) { IDirect3DSurface8_Release(&g_cur_ds->iface); g_cur_ds = NULL; }
      if (g_auto_ds) { IDirect3DSurface8_Release(&g_auto_ds->iface); g_auto_ds = NULL; }
@@ -1605,10 +1813,19 @@ index cad4d82..bcacfb2 100644
      rhi_set_render_target(g_device_state.rhi_default_rtv, g_auto_ds->dsv);
  
 diff --git a/src/d3d/d3d8_display.c b/src/d3d/d3d8_display.c
-index 5b5234b..b5fcf86 100644
+index 5b5234b..3c34433 100644
 --- a/src/d3d/d3d8_display.c
 +++ b/src/d3d/d3d8_display.c
-@@ -13,6 +13,7 @@
+@@ -7,12 +7,14 @@
+  * supersampling and antialiases everything the scene contains --
+  * geometry edges, alpha-tested cutouts and the title's own 2D layer
+  * alike. The tap count is baked into the shader at compile time rather
+- * than read from a constant, so the loop unrolls; the scale is fixed for
+- * the life of the process, so there is nothing to recompile for.
++ * than read from a constant, so the loop unrolls; it follows the ratio of
++ * the scene to the window, and is rebuilt when that changes -- a window
++ * resized, or the scale changed from the in-game menu (d3d8_rescale.c).
+  */
  #include "d3d8_display.h"
  #include "recomp_config.h"
  
@@ -1616,7 +1833,7 @@ index 5b5234b..b5fcf86 100644
  #include <stdint.h>
  #include <stdio.h>
  #include <stdlib.h>
-@@ -65,7 +66,10 @@ const D3D8DisplayPolicy *d3d8_display_policy(void)
+@@ -65,7 +67,10 @@ const D3D8DisplayPolicy *d3d8_display_policy(void)
          if (g_policy.scale > 1)
              fprintf(stderr, "D3D8 display: supersampling %ux, box filtered at present\n",
                      g_policy.scale);
@@ -1628,7 +1845,35 @@ index 5b5234b..b5fcf86 100644
  
          v = recomp_config_lookup("RECOMP_WIDESCREEN_2D", "widescreen_2d");
          /* auto -- what a new settings file says -- is the title's own
-@@ -216,16 +220,43 @@ void d3d8_display_scene_size(UINT guest_w, UINT guest_h,
+@@ -207,6 +212,27 @@ void d3d8_display_frame_done(void)
+     g_frame_drew_3d = 0;
+ }
+ 
++UINT d3d8_display_scale(void)
++{
++    return d3d8_display_policy()->scale;
++}
++
++void d3d8_display_set_scale(UINT scale)
++{
++    d3d8_display_policy();              /* read first, so the read cannot undo this */
++    g_policy.scale = scale < 1 ? 1 : scale > D3D8_DISPLAY_MAX_SCALE ? D3D8_DISPLAY_MAX_SCALE
++                                                                    : scale;
++}
++
++/* The in-game menu's Texture filtering, at once: every draw builds its
++ * samplers from the policy (d3d8_states_apply_sampler), and the sampler
++ * cache is keyed by the whole description, so the next draw has it. */
++void xbox_D3D8SetAnisotropy(int anisotropy)
++{
++    d3d8_display_policy();              /* read first, so the read cannot undo this */
++    g_policy.anisotropy = anisotropy < 1 ? 1 : anisotropy > 16 ? 16 : (UINT)anisotropy;
++}
++
+ void d3d8_display_scene_size(UINT guest_w, UINT guest_h,
+                              UINT *scene_w, UINT *scene_h)
+ {
+@@ -216,16 +242,43 @@ void d3d8_display_scene_size(UINT guest_w, UINT guest_h,
      if (scene_h) *scene_h = guest_h * p->scale;
  }
  
@@ -1679,7 +1924,7 @@ index 5b5234b..b5fcf86 100644
      } else {
          if (shape_w) *shape_w = scene_w;
          if (shape_h) *shape_h = scene_h;
-@@ -239,9 +270,11 @@ void xbox_D3D8DefaultWindowSize(UINT guest_w, UINT guest_h, UINT *width, UINT *h
+@@ -239,9 +292,11 @@ void xbox_D3D8DefaultWindowSize(UINT guest_w, UINT guest_h, UINT *width, UINT *h
  {
      int w, h;
      const char *size = getenv("RECOMP_WINDOW_SIZE");
@@ -1693,7 +1938,7 @@ index 5b5234b..b5fcf86 100644
      /* RECOMP_WINDOW_SIZE=<w>x<h>: the window's client area, for a run whose
       * picture is to be looked at at a real screen's size (the presented
       * frame dumps read the window). Still fitted to the screen. */
-@@ -291,22 +324,26 @@ D3D8DisplayFit d3d8_display_fit(UINT shape_w, UINT shape_h, UINT bb_w, UINT bb_h
+@@ -291,22 +346,26 @@ D3D8DisplayFit d3d8_display_fit(UINT shape_w, UINT shape_h, UINT bb_w, UINT bb_h
   * viewport's. ratio: scene texels per output pixel. texel: one over the
   * scene size, for normalised sampling.
   *
@@ -1729,7 +1974,7 @@ index 5b5234b..b5fcf86 100644
      "struct VSOut { float4 pos : SV_Position; };\n"
      "VSOut vs_main(uint id : SV_VertexID) {\n"
      "    float2 c = float2((id << 1) & 2, id & 2);\n"   /* one oversized triangle */
-@@ -317,25 +354,12 @@ static const char kSource[] =
+@@ -317,25 +376,12 @@ static const char kSource[] =
      "Texture2D<float4> scene : register(t9);\n"
      "Texture2D<float4> ramp : register(t10);\n"
      "SamplerState smp : register(s9);\n"
@@ -1758,7 +2003,7 @@ index 5b5234b..b5fcf86 100644
      "        c.rgb = float3(ramp.Load(int3(k.r, 0, 0)).r, ramp.Load(int3(k.g, 0, 0)).g,\n"
      "                       ramp.Load(int3(k.b, 0, 0)).b);\n"
      "    }\n"
-@@ -351,19 +375,98 @@ static const char kSource[] =
+@@ -351,19 +397,98 @@ static const char kSource[] =
      "        c.rgb = saturate(lerp(float3(l, l, l), x, a.z));\n"
      "    }\n"
      "    return c;\n"
@@ -1858,7 +2103,7 @@ index 5b5234b..b5fcf86 100644
      int             tried, failed;
  } g;
  
-@@ -496,6 +599,52 @@ static RhiShader *compile_one(uint32_t stage, const char *entry, const char *tar
+@@ -496,6 +621,52 @@ static RhiShader *compile_one(uint32_t stage, const char *entry, const char *tar
      return s;
  }
  
@@ -1911,7 +2156,7 @@ index 5b5234b..b5fcf86 100644
  static int create(UINT taps)
  {
      RhiMacro macros[2];
-@@ -512,10 +661,9 @@ static int create(UINT taps)
+@@ -512,10 +683,9 @@ static int create(UINT taps)
  
      /* The tap count follows the window, not the scale: a window of a
       * different shape from the scene gets a different ratio, and one
@@ -1923,7 +2168,7 @@ index 5b5234b..b5fcf86 100644
          rhi_shader_destroy(g.ps); g.ps = NULL;
      }
      g.tried = 1;
-@@ -527,18 +675,22 @@ static int create(UINT taps)
+@@ -527,18 +697,22 @@ static int create(UINT taps)
      macros[1].name = NULL;
      macros[1].value = NULL;
  
@@ -1947,7 +2192,7 @@ index 5b5234b..b5fcf86 100644
  
      /* Opaque, depthless, unculled: this pass replaces the target. */
      memset(&bl, 0, sizeof bl);
-@@ -564,55 +716,86 @@ static int create(UINT taps)
+@@ -564,55 +738,86 @@ static int create(UINT taps)
      return 1;
  }
  
@@ -2061,7 +2306,7 @@ index 5b5234b..b5fcf86 100644
  
      vp.x = (float)fit.x;
      vp.y = (float)fit.y;
-@@ -620,29 +803,145 @@ HRESULT d3d8_display_resolve(RhiView *scene, UINT scene_w, UINT scene_h,
+@@ -620,29 +825,145 @@ HRESULT d3d8_display_resolve(RhiView *scene, UINT scene_w, UINT scene_h,
      vp.height = (float)fit.h;
      vp.min_depth = 0.0f;
      vp.max_depth = 1.0f;
@@ -2227,7 +2472,7 @@ index 5b5234b..b5fcf86 100644
      {
          RhiView *none = NULL;
          rhi_set_textures(9, 1, &none);
-@@ -656,13 +955,20 @@ void d3d8_display_shutdown(void)
+@@ -656,13 +977,20 @@ void d3d8_display_shutdown(void)
  {
      rhi_shader_destroy(g.vs);            g.vs = NULL;
      rhi_shader_destroy(g.ps);            g.ps = NULL;
@@ -2249,7 +2494,7 @@ index 5b5234b..b5fcf86 100644
      g.failed = 0;
  }
 diff --git a/src/d3d/d3d8_display.h b/src/d3d/d3d8_display.h
-index bbc6297..c02dd6c 100644
+index bbc6297..a84825e 100644
 --- a/src/d3d/d3d8_display.h
 +++ b/src/d3d/d3d8_display.h
 @@ -35,6 +35,7 @@ typedef struct D3D8DisplayPolicy {
@@ -2260,7 +2505,18 @@ index bbc6297..c02dd6c 100644
      /* RECOMP_WIDESCREEN_2D=centre: in widescreen, every 2D draw is kept at
       * 4:3 in the middle, backdrops included, and only whole-screen passes
       * (flat fades, effects over a copy of the frame) span the picture.
-@@ -77,6 +78,8 @@ D3D8DisplayFit d3d8_display_fit(UINT shape_w, UINT shape_h, UINT bb_w, UINT bb_h
+@@ -64,6 +65,10 @@ void d3d8_display_note_3d_draw(void);
+  * guest_h. Equal to the guest's own size when nothing is scaled. */
+ void d3d8_display_scene_size(UINT guest_w, UINT guest_h,
+                              UINT *scene_w, UINT *scene_h);
++/* The scale the scene is rendered at, changed while running (the in-game
++ * menu's Resolution, applied by the device between frames). */
++UINT d3d8_display_scale(void);
++void d3d8_display_set_scale(UINT scale);
+ 
+ /* Where the scene lands inside a back buffer of bb_w by bb_h: the largest
+  * centred rectangle with the scene's own shape. Equal to the whole buffer
+@@ -77,6 +82,8 @@ D3D8DisplayFit d3d8_display_fit(UINT shape_w, UINT shape_h, UINT bb_w, UINT bb_h
   * the ratio of the two is used. */
  void d3d8_display_output_shape(UINT scene_w, UINT scene_h,
                                 UINT *shape_w, UINT *shape_h);
@@ -2270,7 +2526,7 @@ index bbc6297..c02dd6c 100644
  /* The part of the frame shown (xbox_D3D8SetPresentCrop), as fractions
   * x, y, w, h; 0 and the whole frame when there is none. */
 diff --git a/src/d3d/d3d8_internal.h b/src/d3d/d3d8_internal.h
-index 10f10a3..de86ff7 100644
+index 10f10a3..da925ae 100644
 --- a/src/d3d/d3d8_internal.h
 +++ b/src/d3d/d3d8_internal.h
 @@ -87,6 +87,7 @@ UINT                 d3d8_GetBackbufferHeight(void);
@@ -2281,6 +2537,63 @@ index 10f10a3..de86ff7 100644
  
  /* Base texture currently bound to a texture stage (2D/cube/volume),
   * or NULL if nothing is bound. */
+@@ -186,6 +187,7 @@ typedef struct D3D8Texture {
+     /* The image is this many times width x height: a render target made at
+      * the scene's scale (d3d8_offscreen_scale). 0 or 1: the title's size. */
+     UINT                    host_scale;
++    UINT                    rt_slot;      /* 1 + its place among render targets (rescale) */
+ } D3D8Texture;
+ 
+ typedef struct D3D8Surface {
+@@ -230,6 +232,13 @@ typedef struct D3D8Surface {
+     const BYTE             *palette_sys;  /* raw level data (1 byte/texel) */
+     UINT                    palette_pitch;
+     UINT                    palette_index; /* stage palette baked into it */
++
++    /* 1 + its place among live surfaces, so a change of the scene's scale
++     * can find every surface over an image it remakes (d3d8_resources_rescale). */
++    UINT                    live_slot;
++    /* Its image is its own (CreateRenderTarget, CreateDepthStencilSurface),
++     * not a texture's or the device's: remade with it. */
++    BOOL                    own_image;
+ } D3D8Surface;
+ 
+ /* 2D texture. See tex_* implementation.
+@@ -255,6 +264,7 @@ typedef struct D3D8CubeTexture {
+     BOOL                    dirty;
+     UINT                    palette;    /* Palette index (texture stage) this P8 texture bakes */
+     UINT                    host_scale;     /* as D3D8Texture's */
++    UINT                    rt_slot;        /* as D3D8Texture's */
+ } D3D8CubeTexture;
+ 
+ /* The factor an offscreen render target or depth surface of w x h is made
+@@ -263,9 +273,25 @@ typedef struct D3D8CubeTexture {
+  * as sharp as the screen it ends up on. 1 below a scaled scene, with
+  * RECOMP_RT_SCALE=0, or where the image would pass the backend's size. */
+ UINT d3d8_offscreen_scale(UINT w, UINT h);
+-/* The device's scene target over the title's size, when the device is made. */
++/* The device's scene target over the title's size, when the device is made
++ * and when the in-game menu changes the resolution (d3d8_rescale.c). */
+ void d3d8_set_scene_scale(UINT s);
+ 
++/* A change of the scene's scale while running (d3d8_rescale.c). Every render
++ * target and depth texture, cube and surface still alive is remade at the
++ * new d3d8_offscreen_scale by `remake` -- a new image of the same kind at
++ * w x h host pixels, holding the old one's picture -- and its views and the
++ * surfaces over it follow. The objects the title holds stay the same. */
++typedef RhiImage *(*D3D8RemakeImage)(RhiImage *old, UINT w, UINT h);
++void d3d8_resources_rescale(D3D8RemakeImage remake);
++/* Every live surface over `old` moved to `repl`, with its views remade; a
++ * nonzero w and h is its new size (the device's scene and depth). */
++void d3d8_surfaces_retarget(RhiImage *old, RhiImage *repl, UINT host_scale, UINT w, UINT h);
++/* d3d8_rescale.c: a new image like `old` at w x h, its picture stretched in
++ * (colour) or cleared (depth). NULL if it could not be made. */
++RhiImage *d3d8_rescale_remake(RhiImage *old, UINT w, UINT h);
++void d3d8_rescale_shutdown(void);
++
+ /* 3D texture. The leading fields mirror D3D8CubeTexture
+  * up to `srv` (layout overlay) when read through the D3D8Texture prefix.
+  * Note `depth` is placed AFTER `levels` so width/height/levels stay at the
 diff --git a/src/d3d/d3d8_movie.c b/src/d3d/d3d8_movie.c
 index 779fb37..ffaf8f6 100644
 --- a/src/d3d/d3d8_movie.c
@@ -2300,11 +2613,365 @@ index 779fb37..ffaf8f6 100644
      c.w = ba > fa ? 2.0f * fa / ba : 2.0f;
      c.h = ba > fa ? 2.0f : 2.0f * ba / fa;
      c.x = -c.w / 2.0f;
+diff --git a/src/d3d/d3d8_rescale.c b/src/d3d/d3d8_rescale.c
+new file mode 100644
+index 0000000..0befe82
+--- /dev/null
++++ b/src/d3d/d3d8_rescale.c
+@@ -0,0 +1,290 @@
++/*
++ * d3d8_rescale.c -- the scene's scale changed while running.
++ *
++ * The in-game menu's Resolution used to apply at the next start, because
++ * the scale is in the size of every image a title renders into: the scene,
++ * its depth, and each render target and depth texture (d3d8_offscreen_scale).
++ * A change remakes those images at the new size, between two frames, under
++ * the objects the title already holds (d3d8_resources_rescale), so nothing
++ * the title or src/hle keeps has to know.
++ *
++ * What each image held is carried over: colour is drawn into the new image,
++ * box-averaged when it shrinks and repeated when it grows, so the picture
++ * the menu is shown over stays as it was and a target a title filled once
++ * (a reflection, a copy of the screen) is not lost. Depth is cleared to the
++ * far plane; a title clears its own at the start of the frames that use it.
++ * A multisampled image cannot be read here and starts black.
++ */
++#include "d3d8_internal.h"
++
++#include <stdio.h>
++#include <string.h>
++
++static struct {
++    int             tried, failed;
++    RhiShader      *vs;
++    RhiShader      *ps, *ps_layer;      /* one layer of a 2D image, one of an array */
++    RhiBuffer      *cb;
++    RhiBlendState  *blend;
++    RhiDepthState  *depth;
++    RhiRasterState *raster;
++} g;
++
++/* Source pixel = destination pixel * ratio; taps x taps of them averaged. */
++typedef struct { float ratio_x, ratio_y, taps, inv_taps2; } RescaleConstants;
++
++static const char kSource[] =
++    "cbuffer Rescale : register(b7) { float4 k; };\n"
++    "struct VSOut { float4 pos : SV_Position; };\n"
++    "VSOut vs_main(uint id : SV_VertexID) {\n"
++    "    float2 c = float2((id << 1) & 2, id & 2);\n"   /* one oversized triangle */
++    "    VSOut o;\n"
++    "    o.pos = float4(c * float2(2, -2) + float2(-1, 1), 0, 1);\n"
++    "    return o;\n"
++    "}\n"
++    "#if LAYER\n"
++    "Texture2DArray<float4> src : register(t9);\n"
++    "float4 at(int2 p) { return src.Load(int4(p, 0, 0)); }\n"
++    "#else\n"
++    "Texture2D<float4> src : register(t9);\n"
++    "float4 at(int2 p) { return src.Load(int3(p, 0)); }\n"
++    "#endif\n"
++    "float4 ps_main(VSOut i) : SV_Target {\n"
++    "    int2 p = int2(floor(i.pos.xy) * k.xy);\n"
++    "    int n = (int)k.z;\n"
++    "    float4 sum = 0;\n"
++    "    for (int y = 0; y < n; y++)\n"
++    "        for (int x = 0; x < n; x++)\n"
++    "            sum += at(p + int2(x, y));\n"
++    "    return sum * k.w;\n"
++    "}\n";
++
++static void fail(const char *what)
++{
++    g.failed = 1;
++    fprintf(stderr, "D3D8 rescale: %s failed; what the render targets held is not "
++            "carried over to the new resolution\n", what);
++    fflush(stderr);
++}
++
++static RhiShader *compile_one(uint32_t stage, const char *entry, const char *target,
++                              const char *layer)
++{
++    RhiShaderSource src;
++    RhiMacro macros[2];
++    RhiShader *s;
++    char err[2048];
++
++    macros[0].name = "LAYER";
++    macros[0].value = layer;
++    macros[1].name = NULL;
++    macros[1].value = NULL;
++    memset(&src, 0, sizeof src);
++    src.hlsl = kSource;
++    src.len = sizeof kSource - 1;
++    src.name = "rescale";
++    src.macros = macros;
++    src.entry = entry;
++    src.target = target;
++    s = rhi_shader_create(stage, &src, err, sizeof err);
++    if (!s) {
++        if (err[0])
++            fprintf(stderr, "D3D8 rescale: %s\n", err);
++        fail(stage == RHI_STAGE_VERTEX ? "the vertex shader" : "the pixel shader");
++    }
++    return s;
++}
++
++static int create(void)
++{
++    RhiBufferDesc bd;
++    RhiBlendDesc bl;
++    RhiDepthDesc ds;
++    RhiRasterDesc rd;
++
++    if (g.failed) return 0;
++    if (g.tried) return 1;
++    g.tried = 1;
++    if (!rhi_device_ready()) { g.failed = 1; return 0; }
++
++    if (!(g.vs = compile_one(RHI_STAGE_VERTEX, "vs_main", "vs_4_0", "0"))) return 0;
++    if (!(g.ps = compile_one(RHI_STAGE_PIXEL, "ps_main", "ps_4_0", "0"))) return 0;
++    if (!(g.ps_layer = compile_one(RHI_STAGE_PIXEL, "ps_main", "ps_4_0", "1"))) return 0;
++
++    memset(&bd, 0, sizeof bd);
++    bd.size = sizeof(RescaleConstants);
++    bd.usage = RHI_USAGE_DYNAMIC;
++    bd.bind = RHI_BIND_UNIFORM;
++    bd.cpu_access = RHI_CPU_WRITE;
++    if (!(g.cb = rhi_buffer_create(&bd, NULL))) { fail("CreateBuffer"); return 0; }
++
++    memset(&bl, 0, sizeof bl);
++    bl.write_mask = RHI_WRITE_ALL;
++    if (!(g.blend = rhi_blend_state_create(&bl))) { fail("CreateBlendState"); return 0; }
++
++    memset(&ds, 0, sizeof ds);
++    if (!(g.depth = rhi_depth_state_create(&ds))) { fail("CreateDepthStencilState"); return 0; }
++
++    memset(&rd, 0, sizeof rd);
++    rd.fill = RHI_FILL_SOLID;
++    rd.cull = RHI_CULL_NONE;
++    rd.depth_clip = 1;
++    if (!(g.raster = rhi_raster_state_create(&rd))) { fail("CreateRasterizerState"); return 0; }
++    return 1;
++}
++
++static int is_depth(RhiFormat f)
++{
++    return f == RHI_FORMAT_D16_UNORM || f == RHI_FORMAT_D24_UNORM_S8_UINT ||
++           f == RHI_FORMAT_D32_FLOAT;
++}
++
++/* One subresource of src drawn into the same one of dst. */
++static void copy_one(RhiImage *dst, const RhiImageDesc *dd, RhiImage *src,
++                     const RhiImageDesc *sd, UINT mip, UINT layer, int array)
++{
++    RhiViewDesc vd;
++    RhiView *rtv, *srv;
++    RhiViewport vp;
++    RescaleConstants c;
++    float blend_factor[4] = { 1, 1, 1, 1 };
++    UINT dw = dd->width >> mip ? dd->width >> mip : 1;
++    UINT dh = dd->height >> mip ? dd->height >> mip : 1;
++    UINT sw = sd->width >> mip ? sd->width >> mip : 1;
++    UINT sh = sd->height >> mip ? sd->height >> mip : 1;
++    UINT taps;
++    void *mapped;
++
++    memset(&vd, 0, sizeof vd);
++    vd.format = dd->format;
++    vd.dim = array ? RHI_VIEW_DIM_2D_ARRAY : RHI_VIEW_DIM_2D;
++    vd.base_mip = mip;
++    vd.mip_count = 1;
++    vd.base_layer = layer;
++    vd.layer_count = 1;
++    rtv = rhi_view_create(dst, RHI_VIEW_RENDER_TARGET, &vd);
++    srv = rtv ? rhi_view_create(src, RHI_VIEW_SAMPLED, &vd) : NULL;
++    if (!srv) {
++        if (rtv) {
++            float black[4] = { 0, 0, 0, 0 };
++            rhi_clear_color(rtv, black);
++        }
++        rhi_view_destroy(rtv);
++        return;
++    }
++
++    /* Shrinking by a whole factor averages each block; anything else takes
++     * the pixel it lands on. */
++    taps = (sw > dw && sw % dw == 0 && sh % dh == 0 && sw / dw == sh / dh) ? sw / dw : 1;
++    if (taps > 8)
++        taps = 8;
++    c.ratio_x = (float)sw / (float)dw;
++    c.ratio_y = (float)sh / (float)dh;
++    c.taps = (float)taps;
++    c.inv_taps2 = 1.0f / (float)(taps * taps);
++    if ((mapped = rhi_buffer_map(g.cb, RHI_MAP_WRITE_DISCARD)) != NULL) {
++        memcpy(mapped, &c, sizeof c);
++        rhi_buffer_unmap(g.cb);
++    }
++    vp.x = vp.y = 0.0f;
++    vp.width = (float)dw;
++    vp.height = (float)dh;
++    vp.min_depth = 0.0f;
++    vp.max_depth = 1.0f;
++    rhi_set_render_target(rtv, NULL);
++    rhi_set_viewports(1, &vp);
++    rhi_set_vertex_layout(NULL);
++    rhi_set_topology(RHI_TOPOLOGY_TRIANGLES);
++    rhi_set_shader(RHI_STAGE_VERTEX, g.vs);
++    rhi_set_shader(RHI_STAGE_PIXEL, array ? g.ps_layer : g.ps);
++    rhi_set_uniform_buffers(RHI_STAGE_PIXEL, 7, 1, &g.cb);
++    rhi_set_textures(9, 1, &srv);
++    rhi_set_blend_state(g.blend, blend_factor, 0xFFFFFFFF);
++    rhi_set_depth_state(g.depth, 0);
++    rhi_set_raster_state(g.raster);
++    rhi_draw(3, 0);
++    {
++        RhiView *none = NULL;
++        rhi_set_textures(9, 1, &none);
++    }
++    rhi_view_destroy(srv);
++    rhi_view_destroy(rtv);
++}
++
++static void clear_depth(RhiImage *dst, const RhiImageDesc *dd, int array)
++{
++    UINT mip, layer, layers = dd->depth ? dd->depth : 1;
++
++    for (layer = 0; layer < layers; layer++)
++        for (mip = 0; mip < (dd->mip_levels ? dd->mip_levels : 1); mip++) {
++            RhiViewDesc vd;
++            RhiView *v;
++
++            memset(&vd, 0, sizeof vd);
++            vd.format = dd->format;
++            vd.dim = array ? RHI_VIEW_DIM_2D_ARRAY : RHI_VIEW_DIM_2D;
++            vd.base_mip = mip;
++            vd.mip_count = 1;
++            vd.base_layer = layer;
++            vd.layer_count = 1;
++            if ((v = rhi_view_create(dst, RHI_VIEW_DEPTH, &vd)) != NULL) {
++                rhi_clear_depth(v, RHI_CLEAR_DEPTH | RHI_CLEAR_STENCIL, 1.0f, 0);
++                rhi_view_destroy(v);
++            }
++        }
++}
++
++RhiImage *d3d8_rescale_remake(RhiImage *old, UINT w, UINT h)
++{
++    RhiImageDesc sd, dd;
++    RhiImage *img;
++    RhiOutputState saved;
++    int array;
++
++    if (!old || !w || !h || !rhi_device_ready())
++        return NULL;
++    rhi_image_get_desc(old, &sd);
++    dd = sd;
++    dd.width = w;
++    dd.height = h;
++    if (!(img = rhi_image_create(&dd, NULL))) {
++        fprintf(stderr, "D3D8 rescale: a %ux%u image could not be made\n", w, h);
++        return NULL;
++    }
++    array = dd.type == RHI_IMAGE_2D && dd.depth > 1;
++
++    rhi_output_save(&saved);
++    if (is_depth(dd.format)) {
++        clear_depth(img, &dd, array);
++    } else if ((dd.bind & RHI_BIND_RENDER_TARGET) && (sd.bind & RHI_BIND_SAMPLED) &&
++               dd.samples <= 1 && create()) {
++        UINT mip, layer, layers = dd.depth ? dd.depth : 1;
++
++        for (layer = 0; layer < layers; layer++)
++            for (mip = 0; mip < (dd.mip_levels ? dd.mip_levels : 1); mip++)
++                copy_one(img, &dd, old, &sd, mip, layer, array);
++    } else if (dd.bind & RHI_BIND_RENDER_TARGET) {
++        RhiView *v = rhi_view_create(img, RHI_VIEW_RENDER_TARGET, NULL);
++        float black[4] = { 0, 0, 0, 0 };
++
++        if (v) {
++            rhi_clear_color(v, black);
++            rhi_view_destroy(v);
++        }
++    }
++    rhi_output_restore(&saved);
++    return img;
++}
++
++void d3d8_rescale_shutdown(void)
++{
++    rhi_shader_destroy(g.vs);            g.vs = NULL;
++    rhi_shader_destroy(g.ps);            g.ps = NULL;
++    rhi_shader_destroy(g.ps_layer);      g.ps_layer = NULL;
++    rhi_buffer_destroy(g.cb);            g.cb = NULL;
++    rhi_blend_state_destroy(g.blend);    g.blend = NULL;
++    rhi_depth_state_destroy(g.depth);    g.depth = NULL;
++    rhi_raster_state_destroy(g.raster);  g.raster = NULL;
++    g.tried = 0;
++    g.failed = 0;
++}
 diff --git a/src/d3d/d3d8_resources.c b/src/d3d/d3d8_resources.c
-index 4d1d029..f24ff04 100644
+index 4d1d029..06e3bae 100644
 --- a/src/d3d/d3d8_resources.c
 +++ b/src/d3d/d3d8_resources.c
-@@ -475,6 +475,8 @@ BOOL d3d8_format_has_conversion(D3DFORMAT fmt)
+@@ -28,6 +28,57 @@ static void d3d8_upload_mip_level(RhiImage *image, D3DFORMAT fmt,
+                                   const BYTE *src_data, UINT src_row_pitch,
+                                   UINT palette);
+ 
++/* ================================================================
++ * Live render targets and surfaces
++ *
++ * Kept so the scene's scale can change while running (the in-game menu's
++ * Resolution, d3d8_rescale.c): every image made at the scale is found and
++ * remade, and every surface over one follows it. Each object holds its
++ * place in its list (1-based, 0: not in one), so leaving is a swap with
++ * the last. Touched only from the thread that draws, as the rest of this
++ * file is.
++ * ================================================================ */
++
++typedef struct {
++    void  **at;
++    UINT    n, cap;
++    size_t  slot;                       /* offsetof the object's UINT slot */
++} live_list;
++
++static live_list g_live_surfaces = { NULL, 0, 0, offsetof(D3D8Surface, live_slot) };
++static live_list g_live_textures = { NULL, 0, 0, offsetof(D3D8Texture, rt_slot) };
++static live_list g_live_cubes = { NULL, 0, 0, offsetof(D3D8CubeTexture, rt_slot) };
++
++#define LIVE_SLOT(l, p) (*(UINT *)((BYTE *)(p) + (l)->slot))
++
++static void live_put(live_list *l, void *p)
++{
++    if (LIVE_SLOT(l, p))
++        return;
++    if (l->n == l->cap) {
++        UINT cap = l->cap ? l->cap * 2 : 256;
++        void **at = (void **)realloc(l->at, cap * sizeof *at);
++
++        if (!at)
++            return;                     /* not rescaled; drawn as it is */
++        l->at = at;
++        l->cap = cap;
++    }
++    l->at[l->n++] = p;
++    LIVE_SLOT(l, p) = l->n;
++}
++
++static void live_take(live_list *l, void *p)
++{
++    UINT i = LIVE_SLOT(l, p);
++
++    if (!i || i > l->n || l->at[i - 1] != p)
++        return;
++    l->at[i - 1] = l->at[--l->n];
++    LIVE_SLOT(l, l->at[i - 1]) = i;
++    LIVE_SLOT(l, p) = 0;
++}
++
+ /* ================================================================
+  * Format conversion: Xbox D3DFORMAT → DXGI_FORMAT
+  *
+@@ -475,6 +526,8 @@ BOOL d3d8_format_has_conversion(D3DFORMAT fmt)
      case D3DFMT_LIN_AL8:
      case D3DFMT_A8L8:
      case D3DFMT_LIN_A8L8:
@@ -2313,7 +2980,7 @@ index 4d1d029..f24ff04 100644
      case D3DFMT_R5G5B5A1:
      case D3DFMT_LIN_R5G5B5A1:
      case D3DFMT_R4G4B4A4:
-@@ -549,6 +551,20 @@ void d3d8_convert_linear_pixels(D3DFORMAT fmt, UINT width, UINT height,
+@@ -549,6 +602,20 @@ void d3d8_convert_linear_pixels(D3DFORMAT fmt, UINT width, UINT height,
          break;
      }
  
@@ -2334,7 +3001,7 @@ index 4d1d029..f24ff04 100644
      case D3DFMT_R5G5B5A1:
      case D3DFMT_LIN_R5G5B5A1: {
          /* R5G5B5A1 → A1R5G5B5 (B5G5R5A1 UNORM) bit reorder. */
-@@ -720,7 +736,8 @@ void d3d8_convert_linear_pixels(D3DFORMAT fmt, UINT width, UINT height,
+@@ -720,7 +787,8 @@ void d3d8_convert_linear_pixels(D3DFORMAT fmt, UINT width, UINT height,
              uint32_t *d = (uint32_t *)(dst + (size_t)y * width * 4);
              for (x = 0; x < width; x++) {
                  uint32_t w = s[x];
@@ -2344,7 +3011,239 @@ index 4d1d029..f24ff04 100644
                  uint32_t r = (w >> 20) & 0x3FF;
                  uint32_t g = (w >> 10) & 0x3FF;
                  uint32_t b = (w >>  0) & 0x3FF;
-@@ -1540,6 +1557,36 @@ static void d3d8_upload_mip_level(RhiImage *image, D3DFORMAT fmt,
+@@ -1074,6 +1142,7 @@ static ULONG __stdcall tex_Release(IDirect3DTexture8 *self)
+     D3D8Texture *tex = tex_from_iface(self);
+     LONG ref = InterlockedDecrement(&tex->ref_count);
+     if (ref <= 0) {
++        live_take(&g_live_textures, tex);
+         rhi_view_destroy(tex->srv);
+         rhi_image_destroy(tex->image);
+         free(tex->sys_mem);
+@@ -1137,6 +1206,7 @@ static ULONG __stdcall sf_Release(IDirect3DSurface8 *self)
+     D3D8Surface *sf = sf_from_iface(self);
+     LONG ref = InterlockedDecrement(&sf->ref_count);
+     if (ref <= 0) {
++        live_take(&g_live_surfaces, sf);
+         if (sf->locked && !sf->palettized)
+             free(sf->locked_bits);
+         sf->locked = FALSE;
+@@ -1373,6 +1443,64 @@ static const IDirect3DSurface8Vtbl g_sf_vtbl = {
+     sf_GetDevice, sf_GetDesc, sf_LockRect, sf_UnlockRect,
+ };
+ 
++/* A surface's render target or depth view, over its subresource of its
++ * image: at creation, and again when the image is remade at another scale. */
++static void sf_make_views(D3D8Surface *sf)
++{
++    RhiImageDesc id;
++    RhiViewDesc vd;
++    RhiFormat host;
++    UINT mips;
++
++    rhi_image_get_desc(sf->image, &id);
++    mips = id.mip_levels ? id.mip_levels : 1;
++    host = d3d8_to_dxgi_format(sf->format);
++    /* An F16 texture is held as D16 (d3d8_CreateTextureImpl), so its levels
++     * get a D16 depth view. */
++    if (d3d8_format_is_depth(sf->format) && host == RHI_FORMAT_R16_FLOAT)
++        host = RHI_FORMAT_D16_UNORM;
++
++    memset(&vd, 0, sizeof(vd));
++    vd.format = host;
++    vd.dim = (id.type == RHI_IMAGE_2D && id.depth > 1) ? RHI_VIEW_DIM_2D_ARRAY : RHI_VIEW_DIM_2D;
++    vd.base_mip = sf->subresource % mips;
++    vd.base_layer = sf->subresource / mips;
++    vd.layer_count = 1;
++
++    if (d3d8_format_is_depth(sf->format)) {
++        /* F16 has no host depth equivalent; skip the depth view. */
++        if (host == RHI_FORMAT_D16_UNORM ||
++            host == RHI_FORMAT_D24_UNORM_S8_UINT)
++            sf->dsv = rhi_view_create(sf->image, RHI_VIEW_DEPTH, &vd);
++    } else if (sf->usage & D3DUSAGE_RENDERTARGET) {
++        sf->rtv = rhi_view_create(sf->image, RHI_VIEW_RENDER_TARGET, &vd);
++    }
++}
++
++void d3d8_surfaces_retarget(RhiImage *old, RhiImage *repl, UINT host_scale, UINT w, UINT h)
++{
++    UINT i;
++
++    if (!old || !repl || old == repl)
++        return;
++    for (i = 0; i < g_live_surfaces.n; i++) {
++        D3D8Surface *sf = (D3D8Surface *)g_live_surfaces.at[i];
++
++        if (sf->image != old)
++            continue;
++        rhi_view_destroy(sf->rtv); sf->rtv = NULL;
++        rhi_view_destroy(sf->dsv); sf->dsv = NULL;
++        sf->image = rhi_image_retain(repl);
++        rhi_image_destroy(old);              /* the surface's hold on it */
++        sf_make_views(sf);
++        sf->host_scale = host_scale;
++        if (w && h) {
++            sf->width = w;
++            sf->height = h;
++        }
++    }
++}
++
+ /* Create a surface over one level of an image (a texture mip level, cube
+  * face, or a dedicated offscreen render target). Adds a render target view
+  * or depth view when the caller requests it. */
+@@ -1387,11 +1515,7 @@ IDirect3DSurface8 *d3d8_surface_create(RhiImage *image,
+                                        UINT palette_index)
+ {
+     D3D8Surface *sf;
+-    RhiFormat host;
+     RhiImageDesc id;
+-    RhiViewDesc vd;
+-    BOOL is_depth;
+-    BOOL is_array;
+ 
+     if (!image) return NULL;
+ 
+@@ -1408,33 +1532,11 @@ IDirect3DSurface8 *d3d8_surface_create(RhiImage *image,
+     sf->usage = usage;
+ 
+     rhi_image_get_desc(image, &id);
+-    is_array = (id.type == RHI_IMAGE_2D && id.depth > 1);
+-    sf->subresource = array_slice * id.mip_levels + mip_slice;
++    sf->subresource = array_slice * (id.mip_levels ? id.mip_levels : 1) + mip_slice;
+     sf->sample_count = id.samples ? id.samples : 1;
+     sf->multsample_type = multsample_type;
+-
+-    host = d3d8_to_dxgi_format(fmt);
+-    is_depth = d3d8_format_is_depth(fmt);
+-    /* An F16 texture is held as D16 (d3d8_CreateTextureImpl), so its levels
+-     * get a D16 depth view. */
+-    if (is_depth && host == RHI_FORMAT_R16_FLOAT)
+-        host = RHI_FORMAT_D16_UNORM;
+-
+-    memset(&vd, 0, sizeof(vd));
+-    vd.format = host;
+-    vd.dim = is_array ? RHI_VIEW_DIM_2D_ARRAY : RHI_VIEW_DIM_2D;
+-    vd.base_mip = mip_slice;
+-    vd.base_layer = array_slice;
+-    vd.layer_count = 1;
+-
+-    if (is_depth) {
+-        /* F16 has no host depth equivalent; skip the depth view. */
+-        if (host == RHI_FORMAT_D16_UNORM ||
+-            host == RHI_FORMAT_D24_UNORM_S8_UINT)
+-            sf->dsv = rhi_view_create(image, RHI_VIEW_DEPTH, &vd);
+-    } else if (usage & D3DUSAGE_RENDERTARGET) {
+-        sf->rtv = rhi_view_create(image, RHI_VIEW_RENDER_TARGET, &vd);
+-    }
++    sf_make_views(sf);
++    live_put(&g_live_surfaces, sf);
+ 
+     /* P8 surfaces expose the raw palette indices through LockRect. The
+      * index data is not in the host image (it was palette-expanded to
+@@ -1521,6 +1623,101 @@ UINT d3d8_offscreen_scale(UINT w, UINT h)
+     return s;
+ }
+ 
++/* After d3d8_set_scene_scale has changed the scale (d3d8_rescale.c): each
++ * image made at the scale, remade at the new one. One that cannot be made
++ * stays as it was, at the old scale, which every path that reads
++ * host_scale already handles. */
++void d3d8_resources_rescale(D3D8RemakeImage remake)
++{
++    UINT i, remade = 0, kept = 0;
++
++    for (i = 0; i < g_live_textures.n; i++) {
++        D3D8Texture *tex = (D3D8Texture *)g_live_textures.at[i];
++        UINT s = d3d8_offscreen_scale(tex->width, tex->height);
++        RhiView *srv = NULL;
++        RhiImage *img;
++
++        if (!tex->image || s == (tex->host_scale > 1 ? tex->host_scale : 1))
++            continue;
++        if (!(img = remake(tex->image, tex->width * s, tex->height * s))) {
++            kept++;
++            continue;
++        }
++        if (tex->srv) {
++            RhiViewDesc d;
++
++            memset(&d, 0, sizeof d);
++            d.format = tex->host_format;
++            d.dim = RHI_VIEW_DIM_2D;
++            d.mip_count = tex->levels;
++            if (!(srv = rhi_view_create(img, RHI_VIEW_SAMPLED, &d))) {
++                rhi_image_destroy(img);
++                kept++;
++                continue;
++            }
++        }
++        d3d8_surfaces_retarget(tex->image, img, s, 0, 0);
++        rhi_view_destroy(tex->srv);
++        tex->srv = srv;
++        rhi_image_destroy(tex->image);
++        tex->image = img;
++        tex->host_scale = s;
++        remade++;
++    }
++    for (i = 0; i < g_live_cubes.n; i++) {
++        D3D8CubeTexture *cube = (D3D8CubeTexture *)g_live_cubes.at[i];
++        UINT s = d3d8_offscreen_scale(cube->width, cube->width);
++        RhiView *srv = NULL;
++        RhiImage *img;
++
++        if (!cube->image || s == (cube->host_scale > 1 ? cube->host_scale : 1))
++            continue;
++        if (!(img = remake(cube->image, cube->width * s, cube->width * s))) {
++            kept++;
++            continue;
++        }
++        if (cube->srv) {
++            RhiViewDesc d;
++
++            memset(&d, 0, sizeof d);
++            d.format = cube->host_format;
++            d.dim = RHI_VIEW_DIM_CUBE;
++            d.mip_count = cube->levels;
++            if (!(srv = rhi_view_create(img, RHI_VIEW_SAMPLED, &d))) {
++                rhi_image_destroy(img);
++                kept++;
++                continue;
++            }
++        }
++        d3d8_surfaces_retarget(cube->image, img, s, 0, 0);
++        rhi_view_destroy(cube->srv);
++        cube->srv = srv;
++        rhi_image_destroy(cube->image);
++        cube->image = img;
++        cube->host_scale = s;
++        remade++;
++    }
++    for (i = 0; i < g_live_surfaces.n; i++) {
++        D3D8Surface *sf = (D3D8Surface *)g_live_surfaces.at[i];
++        UINT s;
++        RhiImage *img;
++
++        if (!sf->own_image || !sf->image)
++            continue;
++        s = d3d8_offscreen_scale(sf->width, sf->height);
++        if (s == (sf->host_scale > 1 ? sf->host_scale : 1))
++            continue;
++        if (!(img = remake(sf->image, sf->width * s, sf->height * s))) {
++            kept++;
++            continue;
++        }
++        d3d8_surfaces_retarget(sf->image, img, s, 0, 0);
++        rhi_image_destroy(img);                  /* the surface holds it now */
++        remade++;
++    }
++    fprintf(stderr, "D3D8: %u offscreen target(s) remade at the new scale%s\n", remade,
++            kept ? "; some could not be and stay as they were" : "");
++}
+ 
+ /* Upload one 2D mip level (or a single cube face level) into the given
+  * D3D11 texture subresource: unswizzle (swizzled formats), convert to the
+@@ -1540,6 +1737,36 @@ static void d3d8_upload_mip_level(RhiImage *image, D3DFORMAT fmt,
  
      if (!rhi_device_ready() || !image) return;
  
@@ -2381,7 +3280,7 @@ index 4d1d029..f24ff04 100644
      /* Step 1: unswizzle swizzled formats into linear storage. */
      if (!d3d8_format_is_compressed(fmt) && d3d8_format_is_swizzled(fmt)) {
          linear = (BYTE *)malloc((size_t)w * h * bpp);
-@@ -1682,6 +1729,12 @@ HRESULT d3d8_CreateTextureImpl(UINT Width, UINT Height, UINT Levels, DWORD Usage
+@@ -1682,6 +1909,12 @@ HRESULT d3d8_CreateTextureImpl(UINT Width, UINT Height, UINT Levels, DWORD Usage
       * below, so a shadow map still works. */
      if (tex->host_format == RHI_FORMAT_R16_FLOAT && d3d8_format_is_depth(Format))
          tex->host_format = RHI_FORMAT_D16_UNORM;
@@ -2394,6 +3293,32 @@ index 4d1d029..f24ff04 100644
      tex->width = Width;
      tex->height = Height;
      tex->usage = Usage;
+@@ -1772,6 +2005,8 @@ HRESULT d3d8_CreateTextureImpl(UINT Width, UINT Height, UINT Levels, DWORD Usage
+ 
+     tex->iface.lpVtbl = &g_tex_vtbl;
+     tex->ref_count = 1;
++    if (Usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL))
++        live_put(&g_live_textures, tex);         /* made at the scene's scale */
+ 
+     *ppTex = &tex->iface;
+     return S_OK;
+@@ -2021,6 +2256,7 @@ static ULONG __stdcall cube_Release(IDirect3DCubeTexture8 *self)
+     D3D8CubeTexture *cube = cube_from_iface(self);
+     LONG ref = InterlockedDecrement(&cube->ref_count);
+     if (ref <= 0) {
++        live_take(&g_live_cubes, cube);
+         rhi_view_destroy(cube->srv);
+         rhi_image_destroy(cube->image);
+         free(cube->sys_mem);
+@@ -2230,6 +2466,8 @@ HRESULT d3d8_CreateCubeTextureImpl(UINT EdgeLength, UINT Levels, DWORD Usage, D3
+     d3d8_check_overlay();
+     cube->iface.lpVtbl = &g_cube_vtbl;
+     cube->ref_count = 1;
++    if (Usage & D3DUSAGE_RENDERTARGET)
++        live_put(&g_live_cubes, cube);           /* made at the scene's scale */
+ 
+     *ppTex = &cube->iface;
+     return S_OK;
 diff --git a/src/d3d/d3d8_shaders.c b/src/d3d/d3d8_shaders.c
 index eb0e152..086b98c 100644
 --- a/src/d3d/d3d8_shaders.c
@@ -4137,7 +5062,7 @@ index 558df2c..5f0f9f9 100644
  
      return TRUE;
 diff --git a/src/d3d/d3d8_xbox.h b/src/d3d/d3d8_xbox.h
-index 2ac1e91..bf8aae4 100644
+index 2ac1e91..33c6ab6 100644
 --- a/src/d3d/d3d8_xbox.h
 +++ b/src/d3d/d3d8_xbox.h
 @@ -354,6 +354,15 @@ typedef enum D3DRENDERSTATETYPE {
@@ -4175,7 +5100,26 @@ index 2ac1e91..bf8aae4 100644
  } D3DTEXTURESTAGESTATETYPE;
  
  typedef enum D3DTEXTUREOP {
-@@ -1344,6 +1354,9 @@ void xbox_D3D8SetTickSource(uint32_t (*tick)(void));
+@@ -1245,6 +1255,18 @@ void xbox_D3D8SetPostSoften(int mode);
+  * gamma ramp, so the in-game menu drawn over it is left as it is. */
+ void xbox_D3D8SetPicture(int brightness, int contrast, int saturation, int gamma);
+ 
++/* The scale the scene is rendered at (RECOMP_RES_SCALE, 1-8), changed while
++ * running: the in-game menu's Resolution. Applied at the next present, on the
++ * thread that draws, every render target remade at the new size with its
++ * picture carried over (d3d8_rescale.c). Get returns the scale in use. */
++void xbox_D3D8SetResolutionScale(int scale);
++int  xbox_D3D8GetResolutionScale(void);
++
++/* The anisotropy forced where a title filters linearly (RECOMP_ANISO,
++ * 1-16; 1 leaves the title's own), changed while running: the next draw
++ * has it. */
++void xbox_D3D8SetAnisotropy(int anisotropy);
++
+ /* Drawn without the title's scissors (d3d8_device.c): for a title whose
+  * scissors only spare drawing while it holds -- its frames come out the
+  * same without them, as with TimeSplitters 2's doorway rectangles in play
+@@ -1344,6 +1366,9 @@ void xbox_D3D8SetTickSource(uint32_t (*tick)(void));
   * (rhi_swapchain_set_vrr). Called by whoever owns the window, from any
   * thread; the swap chain follows at the next present. */
  void xbox_D3D8SetFullscreen(BOOL on);
@@ -4185,7 +5129,7 @@ index 2ac1e91..bf8aae4 100644
  
  /* The window's drawable size in pixels, from whoever owns the window, on a
   * host where the device cannot ask the window itself: off Windows the
-@@ -1462,6 +1475,11 @@ void          xbox_D3D8ScreenCopyShutdown(void);
+@@ -1462,6 +1487,11 @@ void          xbox_D3D8ScreenCopyShutdown(void);
     drawn W-buffered (D3DZB_USEW), as the Xbox would hold it. */
  HRESULT       xbox_D3D8CopyDepthToTexture(IDirect3DTexture8 *dst);
  void          xbox_D3D8DepthCopyShutdown(void);
@@ -12103,7 +13047,7 @@ index c1e85c5..fee6066 100644
           * second while anything is held. "The game ignores my controller"
           * splits here into a binding that produces nothing, a title that
 diff --git a/src/hle/hle_menu.cpp b/src/hle/hle_menu.cpp
-index 2127de8..eec1b81 100644
+index 2127de8..1996330 100644
 --- a/src/hle/hle_menu.cpp
 +++ b/src/hle/hle_menu.cpp
 @@ -37,6 +37,7 @@ extern "C" {
@@ -12114,10 +13058,12 @@ index 2127de8..eec1b81 100644
  #include "recomp_pad.h"
  #include "recomp_config.h"
  #include "recomp_lockstep.h"
-@@ -47,6 +48,22 @@ extern "C" {
+@@ -47,6 +48,24 @@ extern "C" {
  void xbox_D3D8SetUiHook(void (*draw)(void *out_view, unsigned width, unsigned height));
  void xbox_D3D8SetPostSoften(int mode);
  void xbox_D3D8SetPicture(int brightness, int contrast, int saturation, int gamma);
++void xbox_D3D8SetResolutionScale(int scale);
++void xbox_D3D8SetAnisotropy(int anisotropy);
 +void xbox_D3D8SetAspectMode(int mode);
 +/* xbox_memory_layout.h: the flip gate's low-latency frame start. */
 +void xbox_Nv2aFlipGateSetLowLatency(int on);
@@ -12137,7 +13083,7 @@ index 2127de8..eec1b81 100644
  void host_set_suspended(unsigned reason, int on);
  void host_request_redraw(void);
  int  host_exe_path(char *buf, size_t bytes);
-@@ -113,6 +130,11 @@ ImGuiKey imgui_key(int key)
+@@ -113,6 +132,11 @@ ImGuiKey imgui_key(int key)
      }
  }
  
@@ -12149,7 +13095,7 @@ index 2127de8..eec1b81 100644
  /* Hands what arrived to ImGui. The presenting thread, before NewFrame.
   * Returns how many events it handed over. */
  int queue_drain(ImGuiIO &io)
-@@ -135,7 +157,7 @@ int queue_drain(ImGuiIO &io)
+@@ -135,7 +159,7 @@ int queue_drain(ImGuiIO &io)
          case EV_KEY: {
              ImGuiKey k = imgui_key(e.a);
  
@@ -12158,7 +13104,7 @@ index 2127de8..eec1b81 100644
                  io.AddKeyEvent(k, e.b != 0);
              break;
          }
-@@ -202,16 +224,20 @@ extern "C" void recomp_menu_set_open(int open)
+@@ -202,16 +226,20 @@ extern "C" void recomp_menu_set_open(int open)
          g_held.store(hold);
          g_reload.store(1);
          if (hold) {
@@ -12179,7 +13125,7 @@ index 2127de8..eec1b81 100644
          }
          fprintf(stderr, "[MENU] closed\n");
      }
-@@ -222,6 +248,11 @@ extern "C" void recomp_menu_set_open(int open)
+@@ -222,6 +250,11 @@ extern "C" void recomp_menu_set_open(int open)
  
  extern "C" void recomp_menu_toggle(void)
  {
@@ -12191,7 +13137,7 @@ index 2127de8..eec1b81 100644
      recomp_menu_set_open(!recomp_menu_is_open());
  }
  
-@@ -598,11 +629,12 @@ void render(ImDrawData *dd, RhiView *out, unsigned width, unsigned height)
+@@ -598,11 +631,12 @@ void render(ImDrawData *dd, RhiView *out, unsigned width, unsigned height)
  
  /* ------------------------------------------------------------- the menu */
  
@@ -12208,7 +13154,7 @@ index 2127de8..eec1b81 100644
  const int kAniso[] = {1, 2, 4, 8, 16};
  const char *const kAnisoNames[] = {"Off", "2x", "4x", "8x", "16x"};
  /* post_soften: in the device's order (xbox_D3D8SetPostSoften) */
-@@ -625,7 +657,7 @@ struct Menu {
+@@ -625,7 +659,7 @@ struct Menu {
      bool           pad;          /* one is connected: the menu is presented continuously */
      uint16_t       pad_held;     /* its buttons last frame */
      bool           pad_busy;     /* last frame: an item active or a popup open (B is theirs) */
@@ -12217,14 +13163,16 @@ index 2127de8..eec1b81 100644
      int            tab_want;     /* LB/RB: the tab to show next frame, or -1 */
  } m;
  
-@@ -677,7 +709,6 @@ bool restart_pending()
+@@ -676,9 +710,6 @@ const char *renderer_meant(const char *r)
+ bool restart_pending()
  {
      return strcmp(renderer_meant(m.st.renderer), renderer_meant(m.started.renderer)) != 0 ||
-            m.st.resolution_scale != m.started.resolution_scale ||
+-           m.st.resolution_scale != m.started.resolution_scale ||
 -           m.st.widescreen != m.started.widescreen ||
-            m.st.anisotropy != m.started.anisotropy ||
+-           m.st.anisotropy != m.started.anisotropy ||
             m.st.frame_interp != m.started.frame_interp ||
             m.st.vrr != m.started.vrr;
+ }
 @@ -689,14 +720,6 @@ void next_start_note()
      ImGui::TextDisabled("(next start)");
  }
@@ -12295,10 +13243,12 @@ index 2127de8..eec1b81 100644
 -    if (ImGui::Combo("Resolution", &scale, kScaleNames, 8)) {
 +    if (ImGui::Combo("Resolution", &scale, kScaleNames, kScaleCount)) {
          m.st.resolution_scale = scale + 1;
++        xbox_D3D8SetResolutionScale(m.st.resolution_scale);   /* at the next frame */
          settings_save();
++        host_request_redraw();
      }
-     if (m.st.resolution_scale != m.started.resolution_scale)
-         next_start_note();
+-    if (m.st.resolution_scale != m.started.resolution_scale)
+-        next_start_note();
  
 -    bool wide = m.st.widescreen != 0;
 -    if (ImGui::Checkbox("Widescreen (16:9)", &wide)) {
@@ -12346,7 +13296,19 @@ index 2127de8..eec1b81 100644
      int an = 0;
      for (int i = 0; i < 5; i++)
          if (m.st.anisotropy >= kAniso[i])
-@@ -813,7 +897,9 @@ void tab_display()
+@@ -793,10 +877,9 @@ void tab_display()
+     ImGui::SetNextItemWidth(ImGui::GetFontSize() * 14);
+     if (ImGui::Combo("Texture filtering", &an, kAnisoNames, 5)) {
+         m.st.anisotropy = kAniso[an];
++        xbox_D3D8SetAnisotropy(m.st.anisotropy);     /* at the next draw */
+         settings_save();
+     }
+-    if (m.st.anisotropy != m.started.anisotropy)
+-        next_start_note();
+ 
+     /* The soften pass: at once. */
+     int so = 1;
+@@ -813,7 +896,9 @@ void tab_display()
      if (hle_fov_title_has()) {
          /* Vertical degrees, with how wide that is on this screen's shape. */
          int fov = hle_fov() > 0 ? hle_fov() : g_fov_title;
@@ -12357,7 +13319,7 @@ index 2127de8..eec1b81 100644
          float wide = 2.0f * atanf(tanf((float)fov * 0.00872665f) * aspect) * 57.2957795f;
          char label[64];
          bool online = !g_held.load();
-@@ -845,6 +931,7 @@ void tab_display()
+@@ -845,6 +930,7 @@ void tab_display()
      if (!strcmp(m.test_tab, "Advanced"))
          ImGui::SetNextItemOpen(true);
      if (ImGui::CollapsingHeader("Advanced")) {
@@ -12365,7 +13327,7 @@ index 2127de8..eec1b81 100644
          /* The renderer: Vulkan or Direct3D 11, from the next start. Which one
           * is the default is the title's (Timeslip: Vulkan); the other is kept
           * here, under Advanced, for a machine the default does not suit. */
-@@ -873,6 +960,7 @@ void tab_display()
+@@ -873,6 +959,7 @@ void tab_display()
      if (!strcmp(m.test_tab, "Advanced"))
          ImGui::SetNextItemOpen(true);
      if (ImGui::CollapsingHeader("Advanced")) {
@@ -12373,7 +13335,7 @@ index 2127de8..eec1b81 100644
          /* The renderer: Metal, the Mac's own, or Vulkan through MoltenVK,
           * from the next start. Stored as `moltenvk`, not `vulkan`, which old
           * settings files say and which stays Metal (rhi_select_backend). */
-@@ -895,45 +983,620 @@ void tab_display()
+@@ -895,45 +982,625 @@ void tab_display()
  #endif
  }
  
@@ -12523,8 +13485,11 @@ index 2127de8..eec1b81 100644
 +    } else if (!strcmp(key, "vrr")) {
 +        m.st.vrr = n != 0;                               /* at the next start */
 +    } else if (!strcmp(key, "resolution_scale")) {
-+        if (n >= 1 && n <= 8)
-+            m.st.resolution_scale = n;                   /* at the next start */
++        if (n >= 1 && n <= 8) {
++            m.st.resolution_scale = n;
++            xbox_D3D8SetResolutionScale(n);              /* at the next frame */
++            host_request_redraw();
++        }
 +    } else if (!strcmp(key, "aspect_ratio")) {
 +        RecompAspectMode am = recomp_aspect_parse(v);
 +        recomp_settings_set_aspect(&m.st, am);
@@ -12536,8 +13501,10 @@ index 2127de8..eec1b81 100644
 +        xbox_D3D8SetAspectMode((int)am);
 +        host_request_redraw();
 +    } else if (!strcmp(key, "anisotropy")) {
-+        if (n >= 1 && n <= 16)
-+            m.st.anisotropy = n;                         /* at the next start */
++        if (n >= 1 && n <= 16) {
++            m.st.anisotropy = n;
++            xbox_D3D8SetAnisotropy(n);                   /* at the next draw */
++        }
 +    } else if (!strcmp(key, "post_soften")) {
 +        int so = 1;
 +        for (int i = 0; i < 3; i++)
@@ -12565,7 +13532,8 @@ index 2127de8..eec1b81 100644
 +}
 +
 +void preset_apply(int i)
-+{
+ {
+-    int cap = cap_index(hle_frame_cap());
 +    if (!m.loaded)
 +        settings_load();
 +    for (const char *const *p = g_presets[i].settings; p && p[0] && p[1]; p += 2)
@@ -12669,8 +13637,7 @@ index 2127de8..eec1b81 100644
 +}
 +
 +void tab_emulation()
- {
--    int cap = cap_index(hle_frame_cap());
++{
 +    int rate = xbox_Nv2aFlipGateRate();
 +    bool unlimited = rate == 0;
 +    if (!unlimited)
@@ -13021,7 +13988,7 @@ index 2127de8..eec1b81 100644
  }
  
  void tab_mouse()
-@@ -1019,14 +1682,35 @@ void tab_picture()
+@@ -1019,14 +1686,35 @@ void tab_picture()
      }
  }
  
@@ -13061,7 +14028,7 @@ index 2127de8..eec1b81 100644
          return ImGuiTabItemFlags_SetSelected;   /* LB/RB on a controller */
      return want[0] && !strcmp(want, tab) ? ImGuiTabItemFlags_SetSelected : 0;
  }
-@@ -1052,6 +1736,11 @@ void draw_menu(unsigned width, unsigned height)
+@@ -1052,6 +1740,11 @@ void draw_menu(unsigned width, unsigned height)
                   ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
                   ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings |
                   ImGuiWindowFlags_AlwaysAutoResize);
@@ -13073,7 +14040,7 @@ index 2127de8..eec1b81 100644
      ImGui::SetWindowFontScale(1.35f);
      ImGui::TextUnformatted(online ? "Menu" : "Paused");
      ImGui::SetWindowFontScale(1.0f);
-@@ -1073,29 +1762,53 @@ void draw_menu(unsigned width, unsigned height)
+@@ -1073,29 +1766,53 @@ void draw_menu(unsigned width, unsigned height)
      ImGui::Spacing();
  
      if (ImGui::BeginTabBar("##tabs")) {
@@ -13134,7 +14101,7 @@ index 2127de8..eec1b81 100644
              tab_mouse();
              ImGui::EndTabItem();
          }
-@@ -1145,6 +1858,7 @@ void draw_menu(unsigned width, unsigned height)
+@@ -1145,6 +1862,7 @@ void draw_menu(unsigned width, unsigned height)
          ImGui::Spacing();
          if (ImGui::Button("Quit", ImVec2(em * 7, 0))) {
              settings_save();
@@ -13142,7 +14109,7 @@ index 2127de8..eec1b81 100644
              xbox_HostExit("quit from the in-game menu");
          }
          ImGui::SetItemDefaultFocus();
-@@ -1164,6 +1878,7 @@ void draw_menu(unsigned width, unsigned height)
+@@ -1164,6 +1882,7 @@ void draw_menu(unsigned width, unsigned height)
              char exe[1024];
  
              settings_save();
@@ -13150,7 +14117,7 @@ index 2127de8..eec1b81 100644
              if (host_exe_path(exe, sizeof exe))
                  host_launch_other(exe);
              fprintf(stderr, "[MENU] could not start the game again\n");
-@@ -1209,6 +1924,17 @@ bool pad_poll(ImGuiIO &io, bool just_opened)
+@@ -1209,6 +1928,17 @@ bool pad_poll(ImGuiIO &io, bool just_opened)
      b = all.buttons;
      if (just_opened)
          m.pad_held = b;                  /* what opened it is not a press here */
@@ -13168,7 +14135,7 @@ index 2127de8..eec1b81 100644
      pressed = (uint16_t)(b & ~m.pad_held);
      io.AddKeyEvent(ImGuiKey_GamepadDpadUp, (b & RECOMP_PAD_DPAD_UP) != 0);
      io.AddKeyEvent(ImGuiKey_GamepadDpadDown, (b & RECOMP_PAD_DPAD_DOWN) != 0);
-@@ -1237,7 +1963,8 @@ bool pad_poll(ImGuiIO &io, bool just_opened)
+@@ -1237,7 +1967,8 @@ bool pad_poll(ImGuiIO &io, bool just_opened)
              return true;
          }
          if ((pressed & (RECOMP_PAD_LEFT_SHOULDER | RECOMP_PAD_RIGHT_SHOULDER)) && !m.pad_busy)
@@ -13178,7 +14145,7 @@ index 2127de8..eec1b81 100644
      }
      m.pad_held = b;
      return true;
-@@ -1250,7 +1977,7 @@ void menu_present(void *out_view, unsigned width, unsigned height)
+@@ -1250,7 +1981,7 @@ void menu_present(void *out_view, unsigned width, unsigned height)
          m.picture_tab = false;
      }
      /* RECOMP_MENU_TEST=<seconds>[:<tab>]: the menu opened that long after the
@@ -13187,7 +14154,7 @@ index 2127de8..eec1b81 100644
       * Mouse), presenting all the while, so a test run can take a picture of
       * it (RECOMP_PRESENT_DUMP) on any renderer. */
      {
-@@ -1274,7 +2001,23 @@ void menu_present(void *out_view, unsigned width, unsigned height)
+@@ -1274,7 +2005,23 @@ void menu_present(void *out_view, unsigned width, unsigned height)
              recomp_menu_set_open(1);
          }
      }
@@ -13212,7 +14179,7 @@ index 2127de8..eec1b81 100644
          return;
      if (!gpu_create())
          return;
-@@ -1291,6 +2034,25 @@ void menu_present(void *out_view, unsigned width, unsigned height)
+@@ -1291,6 +2038,25 @@ void menu_present(void *out_view, unsigned width, unsigned height)
          make_base_style();
          g_last = std::chrono::steady_clock::now();
      }
@@ -13238,7 +14205,7 @@ index 2127de8..eec1b81 100644
      /* The file as it is now, each time the menu opens: the launcher or a
       * hand edit may have changed it since. */
      bool just_opened = g_reload.exchange(0) != 0;
-@@ -1335,6 +2097,8 @@ void menu_present(void *out_view, unsigned width, unsigned height)
+@@ -1335,6 +2101,8 @@ void menu_present(void *out_view, unsigned width, unsigned height)
          ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0, 0), io.DisplaySize,
                                                        IM_COL32(0, 0, 0, 130));
      draw_menu(width, height);
@@ -13247,7 +14214,7 @@ index 2127de8..eec1b81 100644
      /* B belongs to an item being changed or a question that is up. */
      m.pad_busy = ImGui::IsAnyItemActive() || ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId);
      m.tab_want = -1;
-@@ -1351,10 +2115,33 @@ void menu_present(void *out_view, unsigned width, unsigned height)
+@@ -1351,10 +2119,33 @@ void menu_present(void *out_view, unsigned width, unsigned height)
  
  } // namespace
  
